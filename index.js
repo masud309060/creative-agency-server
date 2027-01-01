@@ -31,93 +31,120 @@ const uri =
 const servicesDir = path.join(__dirname, 'services');
 fs.ensureDirSync(servicesDir);
 
-if (!uri) {
-  console.warn(
-    'Warning: MongoDB credentials are not configured in .env (set MONGODB_URI or DB_USER and DB_PASSWORD).'
-  );
-} else {
-  const client = new MongoClient(uri, {
-    useNewUrlParser: true,
-    useUnifiedTopology: true,
-  });
+let servicesCollection;
+let ordersCollection;
+let reviewsCollection;
+let adminsCollection;
 
-  client.connect((err) => {
-    if (err) {
-      console.error('MongoDB connection error:', err.message);
-      return;
+async function connectDB() {
+  if (!uri) {
+    console.warn(
+      'Warning: MongoDB credentials are not configured in .env (set MONGODB_URI or DB_USER and DB_PASSWORD).'
+    );
+    return;
+  }
+
+  try {
+    const client = new MongoClient(uri);
+    await client.connect();
+    const db = client.db(dbName);
+    servicesCollection = db.collection('services');
+    ordersCollection = db.collection('orders');
+    reviewsCollection = db.collection('reviews');
+    adminsCollection = db.collection('admin');
+    console.log('Connected to MongoDB');
+  } catch (err) {
+    console.error('MongoDB connection error:', err.message);
+  }
+}
+
+connectDB();
+
+const requireDb = (req, res, next) => {
+  if (!servicesCollection || !ordersCollection || !reviewsCollection || !adminsCollection) {
+    return res.status(503).send({ msg: 'Database connection is not ready yet' });
+  }
+  return next();
+};
+
+app.get('/', (req, res) => {
+  res.send('Creative Agency Server is running');
+});
+
+app.post('/addService', requireDb, (req, res) => {
+  const file = req.files && req.files.file;
+  const { name, description } = req.body;
+
+  if (!file) {
+    return res.status(400).send({ msg: 'Service icon file is required' });
+  }
+
+  const filePath = path.join(servicesDir, path.basename(file.name));
+  file.mv(filePath, async (mvErr) => {
+    if (mvErr) {
+      return res.status(500).send({ msg: 'Failed to upload image' });
     }
 
-    const db = client.db(dbName);
-    const servicesCollection = db.collection('services');
-    const ordersCollection = db.collection('orders');
-    const reviewsCollection = db.collection('reviews');
-    const adminsCollection = db.collection('admin');
+    try {
+      const newImg = fs.readFileSync(filePath);
+      const encImg = newImg.toString('base64');
+      const image = {
+        contentType: file.mimetype,
+        size: file.size,
+        img: Buffer.from(encImg, 'base64'),
+      };
 
-    app.post('/addService', (req, res) => {
-      const file = req.files && req.files.file;
-      const { name, description } = req.body;
-
-      if (!file) {
-        return res.status(400).send({ msg: 'Service icon file is required' });
-      }
-
-      const filePath = path.join(servicesDir, path.basename(file.name));
-      file.mv(filePath, (mvErr) => {
-        if (mvErr) {
-          return res.status(500).send({ msg: 'Failed to upload image' });
-        }
-
-        const newImg = fs.readFileSync(filePath);
-        const encImg = newImg.toString('base64');
-        const image = {
-          contentType: file.mimetype,
-          size: file.size,
-          img: Buffer.from(encImg, 'base64'),
-        };
-
-        servicesCollection
-          .insertOne({ name, description, image })
-          .then((result) => {
-            fs.remove(filePath, (rmErr) => {
-              if (rmErr) {
-                console.error('Failed to clean up temp file:', rmErr);
-              }
-              return res.send(result.insertedCount > 0);
-            });
-          })
-          .catch(() => res.status(500).send({ msg: 'Failed to save service' }));
+      const result = await servicesCollection.insertOne({ name, description, image });
+      await fs.remove(filePath).catch((rmErr) => {
+        console.error('Failed to clean up temp file:', rmErr);
       });
-    });
+      return res.send(Boolean(result.insertedId));
+    } catch {
+      return res.status(500).send({ msg: 'Failed to save service' });
+    }
+  });
+});
 
-    app.get('/services', (req, res) => {
-      servicesCollection
-        .find({})
-        .limit(6)
-        .toArray((findErr, documents) => {
-          if (findErr) {
-            return res.status(500).send({ msg: 'Failed to fetch services' });
-          }
-          return res.send(documents);
-        });
-    });
+app.get('/services', requireDb, async (req, res) => {
+  try {
+    const documents = await servicesCollection.find({}).limit(6).toArray();
+    return res.send(documents);
+  } catch {
+    return res.status(500).send({ msg: 'Failed to fetch services' });
+  }
+});
 
-    app.get('/getService/:id', (req, res) => {
-      if (!ObjectId.isValid(req.params.id)) {
-        return res.status(400).send({ msg: 'Invalid service ID' });
-      }
-      servicesCollection
-        .find({ _id: ObjectId(req.params.id) })
-        .toArray((findErr, documents) => {
-          if (findErr || !documents.length) {
-            return res.status(404).send({ msg: 'Service not found' });
-          }
-          return res.send(documents[0]);
-        });
-    });
+app.get('/getService/:id', requireDb, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).send({ msg: 'Invalid service ID' });
+  }
+  try {
+    const service = await servicesCollection.findOne({ _id: new ObjectId(req.params.id) });
+    if (!service) {
+      return res.status(404).send({ msg: 'Service not found' });
+    }
+    return res.send(service);
+  } catch {
+    return res.status(500).send({ msg: 'Failed to fetch service' });
+  }
+});
 
-    app.post('/addOrder', (req, res) => {
-      const file = req.files && req.files.file;
-      const {
+app.post('/addOrder', requireDb, async (req, res) => {
+  const file = req.files && req.files.file;
+  const {
+    name,
+    email,
+    message,
+    serviceName,
+    serviceDescription,
+    serviceImg,
+    serviceId,
+    price,
+  } = req.body;
+
+  const saveOrder = async (image = null) => {
+    try {
+      const result = await ordersCollection.insertOne({
         name,
         email,
         message,
@@ -126,121 +153,106 @@ if (!uri) {
         serviceImg,
         serviceId,
         price,
-      } = req.body;
+        status: 'pending',
+        image,
+      });
+      return res.send(Boolean(result.insertedId));
+    } catch {
+      return res.status(500).send({ msg: 'Failed to place order' });
+    }
+  };
 
-      const saveOrder = (image = null) => {
-        ordersCollection
-          .insertOne({
-            name,
-            email,
-            message,
-            serviceName,
-            serviceDescription,
-            serviceImg,
-            serviceId,
-            price,
-            status: 'pending',
-            image,
-          })
-          .then((result) => res.send(result.insertedCount > 0))
-          .catch(() => res.status(500).send({ msg: 'Failed to place order' }));
+  if (!file) {
+    return saveOrder(null);
+  }
+
+  const filePath = path.join(servicesDir, path.basename(file.name));
+  file.mv(filePath, async (mvErr) => {
+    if (mvErr) {
+      console.error(mvErr);
+      return res.status(500).send({ msg: 'Failed to upload image' });
+    }
+    try {
+      const newImg = fs.readFileSync(filePath);
+      const encImg = newImg.toString('base64');
+      const image = {
+        contentType: file.mimetype,
+        size: file.size,
+        img: Buffer.from(encImg, 'base64'),
       };
-
-      if (!file) {
-        return saveOrder(null);
-      }
-
-      const filePath = path.join(servicesDir, path.basename(file.name));
-      file.mv(filePath, (mvErr) => {
-        if (mvErr) {
-          console.error(mvErr);
-          return res.status(500).send({ msg: 'Failed to upload image' });
-        }
-        const newImg = fs.readFileSync(filePath);
-        const encImg = newImg.toString('base64');
-        const image = {
-          contentType: file.mimetype,
-          size: file.size,
-          img: Buffer.from(encImg, 'base64'),
-        };
-        fs.remove(filePath, (rmErr) => {
-          if (rmErr) {
-            console.error(rmErr);
-          }
-          return saveOrder(image);
-        });
+      await fs.remove(filePath).catch((rmErr) => {
+        console.error(rmErr);
       });
-    });
-
-    app.get('/serviceList/:email', (req, res) => {
-      const email = req.params.email;
-      adminsCollection.find({ email }).toArray((adminErr, admins) => {
-        if (adminErr) {
-          return res.status(500).send({ msg: 'Failed to check admin status' });
-        }
-        const query = admins.length > 0 ? {} : { email };
-        ordersCollection.find(query).toArray((findErr, documents) => {
-          if (findErr) {
-            return res.status(500).send({ msg: 'Failed to fetch orders' });
-          }
-          return res.send(documents);
-        });
-      });
-    });
-
-    app.patch('/updateOrderStatus/:id', (req, res) => {
-      if (!ObjectId.isValid(req.params.id)) {
-        return res.status(400).send({ msg: 'Invalid order ID' });
-      }
-      const { status } = req.body;
-      ordersCollection
-        .updateOne({ _id: ObjectId(req.params.id) }, { $set: { status } })
-        .then((result) => res.send(result.modifiedCount > 0))
-        .catch(() => res.status(500).send({ msg: 'Failed to update status' }));
-    });
-
-    app.post('/addReview', (req, res) => {
-      const review = req.body;
-      reviewsCollection
-        .insertOne(review)
-        .then((result) => res.send(result.insertedCount > 0))
-        .catch(() => res.status(500).send({ msg: 'Failed to add review' }));
-    });
-
-    app.get('/reviews', (req, res) => {
-      reviewsCollection
-        .find({})
-        .limit(6)
-        .toArray((findErr, documents) => {
-          if (findErr) {
-            return res.status(500).send({ msg: 'Failed to fetch reviews' });
-          }
-          return res.send(documents);
-        });
-    });
-
-    app.post('/addAdmin', (req, res) => {
-      const admin = req.body;
-      adminsCollection
-        .insertOne(admin)
-        .then((result) => res.send(result.insertedCount > 0))
-        .catch(() => res.status(500).send({ msg: 'Failed to add admin' }));
-    });
-
-    app.post('/isAdmin', (req, res) => {
-      const email = req.body.email;
-      adminsCollection.find({ email }).toArray((findErr, admins) => {
-        if (findErr) {
-          return res.status(500).send(false);
-        }
-        return res.send(admins.length > 0);
-      });
-    });
+      return saveOrder(image);
+    } catch {
+      return res.status(500).send({ msg: 'Failed to process image' });
+    }
   });
-}
+});
 
-app.get('/', (req, res) => {
-  res.send('Creative Agency Server is running');
+app.get('/serviceList/:email', requireDb, async (req, res) => {
+  const email = req.params.email;
+  try {
+    const admins = await adminsCollection.find({ email }).toArray();
+    const query = admins.length > 0 ? {} : { email };
+    const documents = await ordersCollection.find(query).toArray();
+    return res.send(documents);
+  } catch {
+    return res.status(500).send({ msg: 'Failed to fetch orders' });
+  }
+});
+
+app.patch('/updateOrderStatus/:id', requireDb, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).send({ msg: 'Invalid order ID' });
+  }
+  const { status } = req.body;
+  try {
+    const result = await ordersCollection.updateOne(
+      { _id: new ObjectId(req.params.id) },
+      { $set: { status } }
+    );
+    return res.send(result.modifiedCount > 0);
+  } catch {
+    return res.status(500).send({ msg: 'Failed to update status' });
+  }
+});
+
+app.post('/addReview', requireDb, async (req, res) => {
+  try {
+    const result = await reviewsCollection.insertOne(req.body);
+    return res.send(Boolean(result.insertedId));
+  } catch {
+    return res.status(500).send({ msg: 'Failed to add review' });
+  }
+});
+
+app.get('/reviews', requireDb, async (req, res) => {
+  try {
+    const documents = await reviewsCollection.find({}).limit(6).toArray();
+    return res.send(documents);
+  } catch {
+    return res.status(500).send({ msg: 'Failed to fetch reviews' });
+  }
+});
+
+app.post('/addAdmin', requireDb, async (req, res) => {
+  try {
+    const result = await adminsCollection.insertOne(req.body);
+    return res.send(Boolean(result.insertedId));
+  } catch {
+    return res.status(500).send({ msg: 'Failed to add admin' });
+  }
+});
+
+app.post('/isAdmin', requireDb, async (req, res) => {
+  const email = req.body.email;
+  try {
+    const admins = await adminsCollection.find({ email }).toArray();
+    return res.send(admins.length > 0);
+  } catch {
+    return res.status(500).send(false);
+  }
 });
 
 const port = process.env.PORT || 5000;
