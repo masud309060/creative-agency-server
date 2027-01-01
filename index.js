@@ -13,12 +13,19 @@ app.use(cors());
 app.use(express.static('services'));
 app.use(fileUpload());
 
-const dbName = process.env.DB_NAME || 'CreativeAgency';
-const dbCluster = process.env.DB_CLUSTER || 'cluster0.rrq7z.mongodb.net';
+const cleanEnv = (val) =>
+  typeof val === 'string' ? val.trim().replace(/^['"]|['"]$/g, '') : '';
+
+const dbName = cleanEnv(process.env.DB_NAME) || 'CreativeAgency';
+const dbCluster = cleanEnv(process.env.DB_CLUSTER) || 'cluster0.rrq7z.mongodb.net';
+const dbUser = cleanEnv(process.env.DB_USER);
+const dbPassword = cleanEnv(process.env.DB_PASSWORD);
+const rawMongoUri = cleanEnv(process.env.MONGODB_URI);
+
 const uri =
-  process.env.MONGODB_URI ||
-  (process.env.DB_USER && process.env.DB_PASSWORD
-    ? `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASSWORD}@${dbCluster}/${dbName}?retryWrites=true&w=majority`
+  rawMongoUri ||
+  (dbUser && dbPassword
+    ? `mongodb+srv://${encodeURIComponent(dbUser)}:${encodeURIComponent(dbPassword)}@${dbCluster}/${dbName}?retryWrites=true&w=majority`
     : null);
 
 const servicesDir = path.join(__dirname, 'services');
